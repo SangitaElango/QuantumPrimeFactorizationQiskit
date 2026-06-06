@@ -1,0 +1,121 @@
+import math
+import fractions
+import numpy as np
+
+from qiskit import QuantumCircuit, QuantumRegister, ClassicalRegister
+from qiskit.circuit.library import QFT, UnitaryGate
+from qiskit.primitives import StatevectorSampler
+
+def get_mod_exp_gate(a, exponent, N, num_target_qubits):
+    """Quantum modular exponentiation gate for Qiskit."""
+    dim = 1 << num_target_qubits
+    matrix = np.zeros((dim, dim), dtype=complex)
+    
+    # Calculate the modular multiplier: a^exponent mod N
+    multiplier = pow(a, exponent, N)
+    
+    # Construct the permutation matrix
+    for x in range(dim):
+        if x < N:
+            # Multiply x by the multiplier modulo N
+            y = (x * multiplier) % N
+            matrix[y, x] = 1.0
+        else:
+            # Identity mapping for states outside the computational basis mod N
+            matrix[x, x] = 1.0
+            
+    # Create the unitary gate and add 1 control qubit
+    gate = UnitaryGate(matrix, label=f"ModExp({a}^{exponent})")
+    return gate.control(1)
+
+def run_shors_algorithm(N=15, a=7):
+    print(f"Attempting to factor N = {N} using a = {a}...\n")
+    
+    # 1. Classical sanity check
+    if math.gcd(a, N) != 1:
+        print(f"Lucky guess! {a} and {N} share a common factor: {math.gcd(a, N)}")
+        return
+
+    # 2. Determine register sizes
+    L = math.ceil(math.log2(N))
+    num_counting_qubits = 2 * L
+    num_target_qubits = L
+
+    # 3. Create the quantum circuit using explicitly named registers
+    qr_count = QuantumRegister(num_counting_qubits, 'count')
+    qr_target = QuantumRegister(num_target_qubits, 'target')
+    cr = ClassicalRegister(num_counting_qubits, 'c')
+    qc = QuantumCircuit(qr_count, qr_target, cr)
+
+    # 4. Initialize registers
+    # Put the counting register into a uniform superposition
+    qc.h(qr_count)
+    
+    # Set the target register to the computational basis state |1>
+    # Note: Qiskit uses Little-Endian ordering naturally, so qubit 0 is the LSB
+    qc.x(qr_target[0])
+
+    # 5. Apply Controlled Modular Exponentiation
+    # Because of Qiskit's Little-Endian convention, we iterate forwards 
+    # instead of backwards (as was required in Cirq).
+    for j in range(num_counting_qubits):
+        exponent = 2 ** j
+        c_gate = get_mod_exp_gate(a, exponent, N, num_target_qubits)
+        # Apply gate controlled on qr_count[j], acting on qr_target
+        qc.append(c_gate, [qr_count[j]] + list(qr_target))
+
+    # 6. Apply the Inverse Quantum Fourier Transform (IQFT)
+    iqft = QFT(num_counting_qubits, inverse=True).to_instruction()
+    qc.append(iqft, qr_count)
+
+    # 7. Measure the counting register into the classical register
+    qc.measure(qr_count, cr)
+
+    # 8. Run the Simulation using Qiskit 1.0+ Primitives
+    print("Executing the quantum circuit...")
+    sampler = StatevectorSampler()
+    
+    # Executing PUBs (Primitive Unified Blocs)
+    job = sampler.run([qc], shots=1)
+    result = job.result()
+    pub_result = result[0]
+    
+    # Extract Qiskit V2 Primitive counts based on our classical register's name ('c')
+    counts = pub_result.data.c.get_counts()
+    measured_bitstring = list(counts.keys())[0]
+    
+    # 9. Classical Post-Processing
+    measured_int = int(measured_bitstring, 2)
+    print(f"Measured Bitstring: {measured_bitstring}")
+    print(f"Measured Integer: {measured_int}")
+    
+    if measured_int == 0:
+        print("Measured 0. The algorithm failed to find a non-trivial period. Try again.")
+        return
+        
+    # Calculate the estimated phase
+    phase = measured_int / (2 ** num_counting_qubits)
+    print(f"Estimated Phase: {phase}")
+    
+    # Find the denominator of the phase fraction to get the period (r)
+    fraction = fractions.Fraction(phase).limit_denominator(N)
+    r = fraction.denominator
+    print(f"Estimated Period (r): {r}")
+    
+    if r % 2 != 0:
+        print("\nFailure: Period 'r' is odd. The algorithm must be rerun.")
+        return
+        
+    # Verify the period yields valid factors
+    half_power = pow(a, r // 2, N)
+    if half_power == N - 1:
+        print("\nFailure: Found trivial factors. The algorithm must be rerun.")
+        return
+        
+    factor1 = math.gcd(half_power - 1, N)
+    factor2 = math.gcd(half_power + 1, N)
+    
+    print(f"\nSuccess! Found factors of {N}: {factor1} and {factor2}")
+
+if __name__ == "__main__":
+    run_shors_algorithm(N=15, a=7)
